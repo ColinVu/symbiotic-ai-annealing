@@ -40,6 +40,7 @@ from ..pipelines.video_training import (
     _load_picklists_nested_from_json,
     _process_single_video_from_cache,
 )
+from ..shelf_map import filter_centroid_dict, load_current_map_from_model_dir
 from ..state_detection.compact_timeline import read_compact_state_table
 from ..training.weak_supervision import spherical_mean
 
@@ -171,14 +172,12 @@ def _predict_constrained(
     centroid_model,
     processed_emb: np.ndarray,
     shelf_prefix: Optional[str],
+    current_map: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, float]:
-    """Nearest-centroid; restricted to shelf_prefix labels when given."""
+    """Nearest-centroid; restricted to SKUs currently on shelf_prefix when given."""
     if not shelf_prefix:
         return centroid_model.predict_with_confidence(processed_emb)
-    candidates = {
-        lab: c for lab, c in centroid_model.centroids.items()
-        if lab.startswith(shelf_prefix)
-    }
+    candidates = filter_centroid_dict(centroid_model.centroids, shelf_prefix, current_map)
     if not candidates:
         return centroid_model.predict_with_confidence(processed_emb)
     x = centroid_model._l2_normalize(processed_emb.reshape(-1))
@@ -210,6 +209,7 @@ def _predict_segments_from_cache(
     frame_skip: int,
     compact_frame_indexing: str,
     verbose: bool,
+    current_map: Optional[Dict[str, str]] = None,
 ) -> List[Tuple[Optional[str], Optional[float]]]:
     """Load segments from disk cache and return shelf-constrained (label, conf) per segment."""
     segments, flat_picklist, _ = _process_single_video_from_cache(
@@ -231,7 +231,7 @@ def _predict_segments_from_cache(
         n = em.shape[0]
         processed = np.vstack([_postprocess(em[i], neutralizer, adapter, device) for i in range(n)])
         mean_emb = spherical_mean(processed)
-        lab, conf = _predict_constrained(centroid_model, mean_emb, shelf_prefix)
+        lab, conf = _predict_constrained(centroid_model, mean_emb, shelf_prefix, current_map)
         results.append((lab, conf))
     return results
 
@@ -252,6 +252,7 @@ def _predict_segments_via_clip(
     blur_threshold: float,
     compact_frame_indexing: str,
     verbose: bool,
+    current_map: Optional[Dict[str, str]] = None,
 ) -> List[Tuple[Optional[str], Optional[float]]]:
     """Embed with CLIP (populates cache), then delegate to cache path."""
     from ..inference.recognizer import ObjectRecognizer
@@ -289,6 +290,7 @@ def _predict_segments_via_clip(
         frame_skip,
         compact_frame_indexing,
         verbose,
+        current_map=current_map if current_map is not None else recognizer.current_map,
     )
 
 
@@ -392,6 +394,7 @@ def run_annotate(
     if verbose:
         print(f"Loading centroid model from {model_p} …")
     centroid_model, metadata = load_model(str(model_p))
+    current_map = load_current_map_from_model_dir(model_p)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     neutralizer, adapter = _load_transforms(str(model_p), metadata, device)
 
@@ -402,7 +405,8 @@ def run_annotate(
     shelf_prefix = SHELF_DIGIT_MAP.get(stem[-1]) if stem else None
 
     if verbose:
-        print(f"Picklist: {total_segs} picks, shelf={shelf_prefix!r}")
+        map_note = f", current_map={len(current_map)} rows" if current_map else ""
+        print(f"Picklist: {total_segs} picks, shelf={shelf_prefix!r}{map_note}")
 
     # ── video metadata ─────────────────────────────────────────────────────────
     cap = cv2.VideoCapture(str(video_p))
@@ -447,6 +451,7 @@ def run_annotate(
             _labels_dir_for_cache,
             centroid_model, neutralizer, adapter, device,
             shelf_prefix, frame_skip, compact_frame_indexing, verbose,
+            current_map=current_map,
         )
     else:
         if verbose:
@@ -457,6 +462,7 @@ def run_annotate(
             centroid_model, neutralizer, adapter, device,
             shelf_prefix, carry_intervals, frame_skip, blur_threshold,
             compact_frame_indexing, verbose,
+            current_map=current_map,
         )
 
     if verbose:

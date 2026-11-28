@@ -53,14 +53,22 @@ def _shelf_centroid_rankings(
     processed_embedding: np.ndarray,
     shelf_prefix: Optional[str],
 ) -> Tuple[Optional[str], List[float]]:
-    """Return nearest shelf label and ascending cosine distances to top-3 shelf centroids."""
+    """Return nearest shelf label and ascending cosine distances to top-3 shelf centroids.
+
+    Candidate membership uses ``current_map.csv`` when present on the model dir:
+    SKUs compete on the shelf they currently sit on, not the letter in their name.
+    """
     if shelf_prefix is None:
         return None, []
-    candidates = {
-        label: centroid
-        for label, centroid in recognizer.model.centroids.items()
-        if str(label).lower().startswith(shelf_prefix)
-    }
+    if hasattr(recognizer, "centroids_on_shelf"):
+        candidates = recognizer.centroids_on_shelf(shelf_prefix)
+    else:
+        current_map = getattr(recognizer, "current_map", None)
+        from ..shelf_map import filter_centroid_dict
+
+        candidates = filter_centroid_dict(
+            recognizer.model.centroids, shelf_prefix, current_map
+        )
     if not candidates:
         return None, []
     x = recognizer.model._l2_normalize(processed_embedding.reshape(-1))

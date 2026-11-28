@@ -10,6 +10,7 @@ from transformers import AutoModel, AutoProcessor
 from ..persistence.model_io import load_model
 from ..embeddings.clip_embedder import embed_image_for_inference
 from ..models.classifier import CentroidModel
+from ..shelf_map import filter_centroid_dict, load_current_map_from_model_dir
 
 
 class ObjectRecognizer:
@@ -35,7 +36,9 @@ class ObjectRecognizer:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = device
         
+        self.model_dir = model_dir
         self.model, self.metadata = load_model(model_dir)
+        self.current_map = load_current_map_from_model_dir(model_dir)
         self.clip_model = None
         self.processor = None
 
@@ -81,6 +84,10 @@ class ObjectRecognizer:
                 t = torch.from_numpy(x).float().unsqueeze(0).to(self.device)
                 x = self._clip_adapter_nn(t).cpu().numpy().reshape(-1)
         return x.astype(np.float64)
+
+    def centroids_on_shelf(self, shelf: str) -> Dict[str, np.ndarray]:
+        """Centroids for SKUs currently seated on ``shelf`` (via current_map.csv)."""
+        return filter_centroid_dict(self.model.centroids, shelf, self.current_map)
 
     def _get_embedding(self, image_path: str) -> Optional[np.ndarray]:
         """Get CLIP embedding for an image."""

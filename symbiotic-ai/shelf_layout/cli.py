@@ -9,6 +9,17 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
+from .apply_map import (
+    ApplyMapError,
+    apply_swap_map,
+    decision_provenance,
+    expected_bins_from_classifier,
+    identity_map,
+    load_map_csv,
+    next_swap_dir,
+    resolve_mapping,
+    should_accept_decision,
+)
 from .engine import DecisionEngine, SnapshotError, load_model
 from .label_free import AmbiguitySettings
 
@@ -267,7 +278,115 @@ def main(argv: Optional[List[str]] = None) -> int:
     sim.add_argument("--cycle-pool-size", type=int, default=12)
     sim.add_argument("--swap-replay-limit", type=int, default=200)
     _add_search_options(sim)
+    apply = subs.add_parser(
+        "apply-classifier",
+        help="Accept Nathan's recommendation and write a classifier clone with current_map.csv",
+    )
+    apply.add_argument("--source-classifier", required=True, help="Baseline classifier directory")
+    apply.add_argument(
+        "--output-dir",
+        help="New classifier folder (default: models/classifier_swap_NN next to the source)",
+    )
+    apply_src = apply.add_mutually_exclusive_group(required=True)
+    apply_src.add_argument(
+        "--decision-dir",
+        help="Nathan recommend output folder (summary.json + move_transactions.csv)",
+    )
+    apply_src.add_argument("--summary-json", help="shelf_layout recommend summary.json")
+    apply_src.add_argument(
+        "--transactions-csv",
+        help="move_transactions.csv applied onto the source classifier map",
+    )
+    apply_src.add_argument("--map-csv", help="Existing original_bin,current_bin CSV")
+    apply_src.add_argument(
+        "--identity",
+        action="store_true",
+        help="Write an identity map from the source classifier labels",
+    )
+    apply.add_argument(
+        "--accept-policy",
+        choices=("moves", "improve", "always", "never"),
+        default="moves",
+        help="moves=non-empty transactions; improve=objective_change<0; always/never override",
+    )
+    apply.add_argument(
+        "--write-on-reject",
+        action="store_true",
+        help="Still clone with the source map when the proposal is rejected / no-move",
+    )
+    apply.add_argument(
+        "--allow-non-warehouse-bins",
+        action="store_true",
+        help="Skip warehouse bin-code checks (for synthetic fixtures)",
+    )
     args = parser.parse_args(argv)
+    if args.command == "apply-classifier":
+        source = Path(args.source_classifier)
+        output = Path(args.output_dir) if args.output_dir else next_swap_dir(source.parent)
+        try:
+            mapping, summary, transactions = resolve_mapping(
+                summary_json=Path(args.summary_json) if args.summary_json else None,
+                decision_dir=Path(args.decision_dir) if args.decision_dir else None,
+                transactions_csv=Path(args.transactions_csv) if args.transactions_csv else None,
+                map_csv=Path(args.map_csv) if args.map_csv else None,
+                identity_from=source if args.identity else None,
+                baseline_classifier=source,
+            )
+            # Identity / explicit map paths skip decision acceptance.
+            if args.identity or args.map_csv:
+                accepted, reason = True, "explicit map/identity"
+            else:
+                accepted, reason = should_accept_decision(
+                    transactions=transactions,
+                    summary=summary,
+                    accept_policy=args.accept_policy,
+                )
+            if not accepted and not args.write_on_reject:
+                report = {
+                    "accepted": False,
+                    "accept_reason": reason,
+                    "source_classifier": str(source),
+                    "output_dir": None,
+                    "transaction_count": len(transactions),
+                    "decision": decision_provenance(summary),
+                }
+                if args.output_dir:
+                    Path(args.output_dir).mkdir(parents=True, exist_ok=True)
+                    report_path = Path(args.output_dir) / "apply_report.json"
+                else:
+                    report_path = source.parent / "apply_report_rejected.json"
+                _write_json(report_path, report)
+                print(
+                    f"Rejected/no-move ({reason}); left {source} unchanged. "
+                    f"Report: {report_path}"
+                )
+                return 0
+            if not accepted and args.write_on_reject:
+                map_path = source / "current_map.csv"
+                mapping = load_map_csv(map_path) if map_path.is_file() else identity_map(
+                    expected_bins_from_classifier(source)
+                )
+                transactions = []
+            result = apply_swap_map(
+                source_classifier=source,
+                output_dir=output,
+                mapping=mapping,
+                require_warehouse_bins=not args.allow_non_warehouse_bins,
+                transactions=transactions,
+                summary=summary,
+                accepted=accepted,
+                accept_reason=reason,
+            )
+            _write_json(output / "apply_report.json", result)
+            print(
+                f"{'Accepted' if accepted else 'Rejected-but-wrote'} ({reason}): "
+                f"{result['current_map']} "
+                f"({result['map_rows']} rows, {result['moved_count']} moved) → {output}"
+            )
+            return 0
+        except (ApplyMapError, OSError, json.JSONDecodeError) as exc:
+            print(f"shelf-layout apply-classifier: {exc}", file=sys.stderr)
+            return 2
     output = Path(args.output_dir)
     try:
         model = load_model(args.model_dir)

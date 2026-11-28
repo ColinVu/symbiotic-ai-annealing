@@ -29,6 +29,7 @@ from ..pipelines.video_training import (
     _load_picklists_nested_from_json,
     _process_single_video_from_cache,
 )
+from ..shelf_map import filter_centroid_dict, label_on_shelf, load_current_map_from_model_dir
 from ..training.weak_supervision import Segment, spherical_mean
 from ..visualization.plots import plot_confusion_matrix
 
@@ -85,6 +86,7 @@ class CachedKNNIndex:
     embeddings: np.ndarray  # (N, D), unit-norm rows
     labels: List[str]
     video_stems: List[str]
+    current_map: Optional[Dict[str, str]] = None
 
     @property
     def size(self) -> int:
@@ -135,12 +137,18 @@ class CachedKNNIndex:
                 embeddings=np.zeros((0, 0), dtype=np.float64),
                 labels=[],
                 video_stems=[],
+                current_map=getattr(predictor, "current_map", None),
             )
 
         matrix = np.vstack(emb_chunks).astype(np.float64)
         if verbose:
             print(f"kNN index: {matrix.shape[0]} training frames from {len(bundles)} videos")
-        return cls(embeddings=matrix, labels=labels, video_stems=video_stems)
+        return cls(
+            embeddings=matrix,
+            labels=labels,
+            video_stems=video_stems,
+            current_map=getattr(predictor, "current_map", None),
+        )
 
     def predict(
         self,
@@ -160,7 +168,8 @@ class CachedKNNIndex:
             mask &= np.array([vs != exclude_video for vs in self.video_stems], dtype=bool)
         if shelf_prefix is not None:
             mask &= np.array(
-                [lab.startswith(shelf_prefix) for lab in self.labels], dtype=bool
+                [label_on_shelf(lab, shelf_prefix, self.current_map) for lab in self.labels],
+                dtype=bool,
             )
 
         if not mask.any():
@@ -195,6 +204,7 @@ class CachedCentroidPredictor:
     def __init__(self, model_dir: str, device: Optional[str] = None):
         self.model_dir = str(Path(model_dir).resolve())
         self.model, self.metadata = load_model(self.model_dir)
+        self.current_map = load_current_map_from_model_dir(self.model_dir)
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = device
@@ -241,16 +251,14 @@ class CachedCentroidPredictor:
     def predict_constrained(
         self, processed_emb: np.ndarray, shelf_prefix: str
     ) -> Tuple[str, float]:
-        """Nearest-centroid prediction restricted to labels starting with ``shelf_prefix``.
+        """Nearest-centroid prediction restricted to SKUs currently on ``shelf_prefix``.
 
         Softmax confidence is renormalised over the candidate subset.
-        Falls back to unconstrained if no centroids match the prefix.
+        Falls back to unconstrained if no centroids match the shelf.
         """
-        candidates = {
-            lab: c
-            for lab, c in self.model.centroids.items()
-            if lab.startswith(shelf_prefix)
-        }
+        candidates = filter_centroid_dict(
+            self.model.centroids, shelf_prefix, self.current_map
+        )
         if not candidates:
             return self.model.predict_with_confidence(processed_emb)
         x = self.model._l2_normalize(processed_emb.reshape(-1))
