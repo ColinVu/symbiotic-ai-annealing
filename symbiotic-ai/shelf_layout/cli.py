@@ -21,6 +21,7 @@ from .apply_map import (
     should_accept_decision,
 )
 from .engine import DecisionEngine, SnapshotError, load_model
+from .gate import run_gate_handoff
 from .label_free import AmbiguitySettings
 
 
@@ -319,7 +320,79 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Skip warehouse bin-code checks (for synthetic fixtures)",
     )
+    gate = subs.add_parser(
+        "gate-handoff",
+        help="Apply seats, retest identification accuracy, promote only if accuracy rose",
+    )
+    gate.add_argument("--source-classifier", required=True)
+    gate.add_argument("--output-dir", required=True, help="Writes gate_report.json / items.json")
+    gate_src = gate.add_mutually_exclusive_group(required=True)
+    gate_src.add_argument("--decision-dir")
+    gate_src.add_argument("--summary-json")
+    gate_src.add_argument("--transactions-csv")
+    gate_src.add_argument("--map-csv")
+    gate.add_argument("--candidate-dir", help="Classifier clone path (default: next classifier_swap_NN)")
+    gate.add_argument("--snapshot", help="If promoted, write next_snapshot.json with new items")
+    gate.add_argument("--videos-dir")
+    gate.add_argument("--picklist-json-dir")
+    gate.add_argument("--manual-labels-dir")
+    gate.add_argument("--ground-truth-csv")
+    gate.add_argument("--cache-dir", help="Embedding cache root (default: <source>/.cache)")
+    gate.add_argument("--frame-skip", type=int, default=4)
+    gate.add_argument("--compact-frame-indexing", default="opencv0")
+    gate.add_argument("--allow-non-warehouse-bins", action="store_true")
+    gate.add_argument(
+        "--run-recommend",
+        action="store_true",
+        help="Only if promoted: run recommend on next_snapshot.json into <output-dir>/nathan_next",
+    )
+    gate.add_argument("--move-cost", type=float, default=None)
+    gate.add_argument("--max-moved", type=int, default=12)
+    gate.add_argument("--cycle-pool-size", type=int, default=12)
+    gate.add_argument("--swap-replay-limit", type=int, default=200)
+    _add_mode_options(gate)
+    _add_search_options(gate)
     args = parser.parse_args(argv)
+    if args.command == "gate-handoff":
+        try:
+            report = run_gate_handoff(
+                source_classifier=args.source_classifier,
+                output_dir=args.output_dir,
+                decision_dir=args.decision_dir,
+                summary_json=args.summary_json,
+                transactions_csv=args.transactions_csv,
+                map_csv=args.map_csv,
+                candidate_dir=args.candidate_dir,
+                snapshot_path=args.snapshot,
+                videos_dir=args.videos_dir,
+                picklist_json_dir=args.picklist_json_dir,
+                manual_labels_dir=args.manual_labels_dir,
+                ground_truth_csv=args.ground_truth_csv,
+                cache_dir=args.cache_dir,
+                frame_skip=args.frame_skip,
+                compact_frame_indexing=args.compact_frame_indexing,
+                allow_non_warehouse_bins=args.allow_non_warehouse_bins,
+            )
+            if args.run_recommend and report.get("should_continue"):
+                next_snap = Path(args.output_dir) / "next_snapshot.json"
+                if not next_snap.is_file():
+                    raise ApplyMapError("--run-recommend needs --snapshot so next_snapshot.json exists")
+                model = load_model(report["active_model_dir"])
+                snapshot = json.loads(next_snap.read_text(encoding="utf-8"))
+                engine = _engine(snapshot, model, args)
+                result = engine.recommend(
+                    move_cost=args.move_cost,
+                    max_moved=args.max_moved,
+                    cycle_pool_size=args.cycle_pool_size,
+                    swap_replay_limit=args.swap_replay_limit,
+                    **_search_options(args),
+                )
+                _report(engine, "recommend", Path(args.output_dir) / "nathan_next", result, None)
+                print(f"Nathan recommend written under {Path(args.output_dir) / 'nathan_next'}")
+            return 0 if report.get("should_continue") else 1
+        except (ApplyMapError, OSError, json.JSONDecodeError, FileNotFoundError) as exc:
+            print(f"shelf-layout gate-handoff: {exc}", file=sys.stderr)
+            return 2
     if args.command == "apply-classifier":
         source = Path(args.source_classifier)
         output = Path(args.output_dir) if args.output_dir else next_swap_dir(source.parent)

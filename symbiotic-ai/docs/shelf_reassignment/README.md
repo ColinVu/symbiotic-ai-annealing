@@ -2,6 +2,8 @@
 
 This component recommends when to move items between shelves to reduce recognition mistakes. It makes a recommendation from observations available at the current simulation step; the simulator decides whether to apply the move. The decision component does not move physical items or change the live classifier.
 
+**Classifier seating + accuracy gate:** after a recommendation, apply `current_map.csv`, retest identification, and only then hand an improved classifier back to Nathan. See [CLASSIFIER_SEATING_PIPELINE.md](CLASSIFIER_SEATING_PIPELINE.md).
+
 **Status:** the default implementation now follows the [label-free ambiguity plan](LABEL_FREE_AMBIGUITY_PLAN.md). It works with pickup shelves and embeddings only. `mode="legacy"` keeps the inferred-label path for comparison. Thresholds remain uncalibrated; synthetic checks do not demonstrate accuracy gains.
 
 ## Default label-free implementation
